@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+backend/app/cache/*.pkl
+
+# Frontend
+node_modules/
+.svelte-kit/
+build/
+dist/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Claude Code project config (user-local)
+.claude/
+
+# Original spreadsheet (kept locally as historical reference, not in repo)
+Kerbal rocket calculator v2.xlsx
