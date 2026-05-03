@@ -433,6 +433,12 @@
     updateStageAt(idx, { dv_min: value });
     invalidateCandidates(idx);
   }
+  function onAsparagusToggle(idx: number) {
+    const ds = designedStages[idx];
+    if (!ds) return;
+    updateStageAt(idx, { allow_asparagus: !ds.allow_asparagus });
+    invalidateCandidates(idx);
+  }
   function onTwrBodyChange(idx: number, body: string) {
     updateStageAt(idx, { twr_body: body });
     reevaluateStage(idx);
@@ -626,7 +632,12 @@
       lastDesignedIdx = i;
     }
     if (lastDesignedIdx >= 0) mass += dropsBeforeStageAt(lastDesignedIdx);
-    for (const ds of designedStages) mass += ds.extra_mass_t;
+    // The last designed stage's wet mass already includes extras [0..lastDesignedIdx]
+    // (they're propagated through stagePayloadAt → evaluation.wet_mass_t). Only add
+    // extras for stages that aren't yet propagated (undesigned ones below).
+    for (let i = lastDesignedIdx + 1; i < designedStages.length; i++) {
+      mass += designedStages[i].extra_mass_t;
+    }
     return { mass, cost, dv, stagesDesigned };
   });
 
@@ -1014,6 +1025,17 @@
                 onchange={(e) => onExtraMassChange(i, parseFloat((e.target as HTMLInputElement).value) || 0)}
               />
             </span>
+            <span class="extra-input" title="When on, the optimizer also tries radial-booster configurations (asparagus crossfeed for LFO, parallel-staged SRBs). Default: on for atm_to_vac launch stages, off for vacuum / landing.">
+              <label class="asparagus-toggle">
+                <input
+                  type="checkbox"
+                  checked={ds.allow_asparagus}
+                  onchange={() => onAsparagusToggle(i)}
+                  disabled={designed !== null}
+                />
+                asparagus
+              </label>
+            </span>
             {#if ds.forbid_throttle_locked}
               <span class="throttle-badge" title="Stage covers a leg needing fine throttle control — SRBs excluded.">no-SRB</span>
             {/if}
@@ -1021,6 +1043,16 @@
               <span class="landing-badge" title="Landing leg — tippy designs (height/diameter > 6) are rejected.">landing</span>
             {/if}
           </div>
+          {#if ds.claimed_leg_ids.length > 0}
+            {@const claimedWarnings = defaultsForLegs(legsByIds(legs, ds.claimed_leg_ids)).warnings}
+            {#if claimedWarnings.length > 0}
+              <ul class="stage-warnings">
+                {#each claimedWarnings as w}
+                  <li>⚠ {w}</li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
 
           {#if !ready}
             <p class="hint"><em>Pick a candidate for stage {i} first.</em></p>
@@ -1229,6 +1261,17 @@
     background: #1f2d1f; color: #b3e0a0; border: 1px solid #436f2c;
     padding: 0.05rem 0.4rem; border-radius: 3px; font-size: 0.75rem;
   }
+  .asparagus-toggle {
+    display: inline-flex; align-items: center; gap: 0.3rem;
+    font-size: 0.85rem; color: #c9d1d9;
+    cursor: pointer; user-select: none;
+  }
+  .asparagus-toggle input { width: auto; margin: 0; }
+  .stage-warnings {
+    margin: 0.25rem 0 0.5rem; padding-left: 1.25rem;
+    color: #f0c674; font-size: 0.8rem; list-style: none;
+  }
+  .stage-warnings li { padding: 0.15rem 0; }
   .leg-drop { background: #1a1a26; border-left: 3px solid #6e6efa; }
   .drop-mass-row {
     display: inline-flex; align-items: baseline; gap: 0.4rem;
