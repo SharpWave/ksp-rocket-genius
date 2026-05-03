@@ -124,9 +124,13 @@ export interface BoosterPair {
   engine_part_id: string;
   mode_id?: string | null;
   tanks: TankGroup[];
-  pair_count: number;     // number of symmetric groups (each `group_size` boosters)
-  group_size?: number;    // boosters per group; default 2 (=pair), 3 (=trio), etc.
+  pair_count: number;             // number of symmetric groups
+  group_size?: number;            // boosters per group; default 2 (=pair), 3 (=trio), etc.
   asparagus: boolean;
+  // Optional radial cluster on each booster instance (multi-engine booster).
+  radial_engine_part_id?: string | null;
+  radial_mode_id?: string | null;
+  radial_count?: number;
 }
 
 export interface CaliberOption { diameter_m: number; label: string; }

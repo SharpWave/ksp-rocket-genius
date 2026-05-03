@@ -83,6 +83,8 @@
               {@const groupSize = bp.group_size ?? 2}
               {@const totalBoosters = bp.pair_count * groupSize}
               {@const isSrb = beng?.modes[0]?.engine_kind === 'SolidBooster' && bp.tanks.length === 0}
+              {@const radialCount = bp.radial_count ?? 0}
+              {@const radialEng = bp.radial_engine_part_id ? catalog.engines.find((e) => e.part_id === bp.radial_engine_part_id) : null}
               {@const layoutNote = bp.pair_count > 1
                 ? (isSrb
                     ? `${bp.pair_count} groups of ${groupSize} drop together at burnout`
@@ -94,6 +96,9 @@
                 ⊥ {totalBoosters}× radial <strong>{beng?.title ?? bp.engine_part_id}</strong>
                 {#if bp.tanks.length}
                   + {bp.tanks.map((tg) => `${tg.count}× ${catalog.tanks.find((t) => t.part_id === tg.tank_part_id)?.title ?? tg.tank_part_id}`).join(', ')} each
+                {/if}
+                {#if radialCount > 0 && radialEng}
+                  , each w/ {radialCount}× radial {radialEng.title}
                 {/if}
                 <small>({layoutNote})</small>
               </div>

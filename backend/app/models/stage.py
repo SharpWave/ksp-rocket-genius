@@ -61,6 +61,14 @@ class BoosterPair(BaseModel):
     group_size: int = Field(default=2, ge=2)  # boosters per group; 2=pair, 3=trio, etc.
     asparagus: bool = True               # default v1: asparagus crossfeed
 
+    # Optional: each booster sub-stack can itself carry a radial cluster of
+    # smaller surface-attached engines (e.g. a Reliant booster with 4 Thuds
+    # strapped to its tank). All engines on one booster instance — bottom +
+    # radials — share that booster's tank stack and drop together.
+    radial_engine_part_id: str | None = None
+    radial_mode_id: str | None = None
+    radial_count: int = Field(default=0, ge=0)
+
 
 class StageInput(BaseModel):
     """A user-built stage spec the analyzer evaluates."""

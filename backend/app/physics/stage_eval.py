@@ -30,6 +30,28 @@ from app.models.stage import (
 )
 from app.physics.calibers import diameter_for_part, diameter_for_profile
 
+# Engine-plate dry-mass overhead for multi-engine bottom-mounted clusters.
+# Stock KSP plate masses keyed by the plate's caliber. The optimizer charges
+# this when an EngineGroup has count > 1 and layout in (cluster_mount, bottom_node)
+# — the user's "no clipping" preference means real plate mass is part of the design.
+_ENGINE_PLATE_MASS_BY_DIAM: dict[float, float] = {
+    0.625: 0.04,
+    1.25:  0.07,
+    1.875: 0.10,
+    2.5:   0.20,
+    3.75:  0.40,
+    5.0:   0.60,
+}
+
+
+def _engine_plate_mass(eng_diam: float) -> float:
+    """Plate mass (t) for a multi-engine cluster at the given engine caliber."""
+    if eng_diam <= 0:
+        return 0.20
+    # Round to nearest standard caliber and look up.
+    nearest = min(_ENGINE_PLATE_MASS_BY_DIAM.keys(), key=lambda d: abs(d - eng_diam))
+    return _ENGINE_PLATE_MASS_BY_DIAM[nearest]
+
 from .bodies import G0, gravity
 
 
@@ -169,8 +191,12 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         t = _resolve_tank(catalog, g.tank_part_id)
         center_tanks.append((g, t))
 
-    # Resolve booster pairs (each pair = 2 boosters).
-    booster_resolved: list[tuple[BoosterPair, Engine, EngineMode, list[tuple[TankGroup, Tank]]]] = []
+    # Resolve booster pairs. Each booster instance may also carry a radial
+    # cluster of surface-attached engines on its own tank stack.
+    booster_resolved: list[tuple[
+        BoosterPair, Engine, EngineMode, list[tuple[TankGroup, Tank]],
+        Engine | None, EngineMode | None,
+    ]] = []
     for bp in spec.boosters:
         e = _resolve_engine(catalog, bp.engine_part_id)
         m = _select_mode(e, bp.mode_id)
@@ -178,10 +204,20 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         for g in bp.tanks:
             t = _resolve_tank(catalog, g.tank_part_id)
             bp_tanks.append((g, t))
-        booster_resolved.append((bp, e, m, bp_tanks))
+        # Optional radial cluster on each booster instance.
+        radial_e: Engine | None = None
+        radial_m: EngineMode | None = None
+        if bp.radial_engine_part_id and bp.radial_count > 0:
+            radial_e = _resolve_engine(catalog, bp.radial_engine_part_id)
+            radial_m = _select_mode(radial_e, bp.radial_mode_id)
+        booster_resolved.append((bp, e, m, bp_tanks, radial_e, radial_m))
 
     # Air-breathing engines aren't supported in v1.
-    all_modes = [m for _, _, m in center_engines] + [m for _, _, m, _ in booster_resolved]
+    all_modes = (
+        [m for _, _, m in center_engines]
+        + [m for _, _, m, _, _, _ in booster_resolved]
+        + [rm for _, _, _, _, _, rm in booster_resolved if rm is not None]
+    )
     if any(m.is_air_breathing for m in all_modes):
         warnings.append("Air-breathing engines aren't supported in v1; results unreliable.")
 
@@ -191,24 +227,52 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
     # Center stack: engines (dry) + tanks (dry) + tanks (fuel) + SRB built-in fuel.
     center_engine_dry = sum(_engine_fuel_and_dry(e, m, g.count, densities)[1] for g, e, m in center_engines)
     center_srb_fuel = sum(_engine_fuel_and_dry(e, m, g.count, densities)[0] for g, e, m in center_engines)
+    # Engine-plate overhead: when an EngineGroup explicitly says cluster_mount
+    # (multi-engine plate mount), add plate mass sized to the engine's caliber.
+    # Plain bottom_node count > 1 is left alone so SRB-stack clusters and other
+    # legacy specs aren't penalized — those don't actually use a plate.
+    plate_dry = 0.0
+    for g, e, _m in center_engines:
+        if g.count > 1 and g.layout == "cluster_mount":
+            plate_dry += _engine_plate_mass(diameter_for_part(e.bulkhead_profiles))
+    center_engine_dry += plate_dry
     center_tank_dry = _tank_dry(center_tanks)
     center_tank_fuel = _tank_fuel(center_tanks, densities, consumed)
     center_dry = center_engine_dry + center_tank_dry         # excluding fuel
     center_fuel = center_srb_fuel + center_tank_fuel         # all center fuel
 
-    # Per-pair dry & fuel (one pair = 2 boosters).
+    # Per-pair dry & fuel (one pair = `group_size` boosters; each booster may
+    # itself carry a radial cluster of smaller engines on its own tank).
     pair_specs: list[tuple[BoosterPair, float, float, float, float]] = []
     # (pair, pair_dry, pair_fuel, pair_thrust, pair_isp_eff)
-    for bp, e, m, bp_tanks in booster_resolved:
+    for bp, e, m, bp_tanks, radial_e, radial_m in booster_resolved:
         per_booster_engine_fuel, per_booster_engine_dry = _engine_fuel_and_dry(e, m, 1, densities)
         per_booster_tank_dry = _tank_dry(bp_tanks)
         per_booster_tank_fuel = _tank_fuel(bp_tanks, densities, consumed)
+        # Optional booster-side radial cluster: N more engines per booster
+        # instance, sharing the booster's tanks.
+        per_booster_radial_dry = 0.0
+        per_booster_radial_thrust_vac = 0.0
+        per_booster_radial_isp = 0.0
+        if radial_e is not None and radial_m is not None and bp.radial_count > 0:
+            r_fuel, r_dry = _engine_fuel_and_dry(radial_e, radial_m, bp.radial_count, densities)
+            per_booster_radial_dry = r_dry
+            per_booster_engine_fuel += r_fuel  # SRB-style built-in fuel, if any
+            per_booster_radial_thrust_vac = bp.radial_count * radial_m.max_thrust_kn
+            per_booster_radial_isp = _isp_at_env(radial_m, spec.environment)
         # `group_size` boosters per group (2=pair, 3=trio, etc.).
         gs = bp.group_size
-        pair_dry = gs * (per_booster_engine_dry + per_booster_tank_dry)
+        pair_dry = gs * (per_booster_engine_dry + per_booster_radial_dry + per_booster_tank_dry)
         pair_fuel = gs * (per_booster_engine_fuel + per_booster_tank_fuel)
-        pair_thrust = gs * m.max_thrust_kn
-        pair_isp = _isp_at_env(m, spec.environment)
+        per_booster_thrust = m.max_thrust_kn + per_booster_radial_thrust_vac
+        pair_thrust = gs * per_booster_thrust
+        # Thrust-weighted Isp across the booster's own engines (bottom + cluster).
+        bottom_isp = _isp_at_env(m, spec.environment)
+        if per_booster_radial_thrust_vac > 0 and per_booster_radial_isp > 0 and bottom_isp > 0:
+            inv = (m.max_thrust_kn / bottom_isp) + (per_booster_radial_thrust_vac / per_booster_radial_isp)
+            pair_isp = per_booster_thrust / inv if inv > 0 else 0.0
+        else:
+            pair_isp = bottom_isp
         pair_specs.append((bp, pair_dry, pair_fuel, pair_thrust, pair_isp))
 
     boosters_total_dry = sum(bp.pair_count * d for bp, d, _, _, _ in pair_specs)
@@ -252,10 +316,12 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         g.count * _thrust_at_pressure(m, twr_pressure)
         for g, _, m in center_engines
     )
-    booster_thrust_for_twr = sum(
-        bp.pair_count * bp.group_size * _thrust_at_pressure(m, twr_pressure)
-        for bp, _, m, _ in booster_resolved
-    )
+    booster_thrust_for_twr = 0.0
+    for bp, _e, m, _bt, radial_e, radial_m in booster_resolved:
+        per_booster = _thrust_at_pressure(m, twr_pressure)
+        if radial_m is not None and bp.radial_count > 0:
+            per_booster += bp.radial_count * _thrust_at_pressure(radial_m, twr_pressure)
+        booster_thrust_for_twr += bp.pair_count * bp.group_size * per_booster
     total_thrust_for_twr = center_thrust_for_twr + booster_thrust_for_twr
 
     # --- ΔV calculation ----------------------------------------------------
@@ -285,7 +351,7 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
 
         srb_phases: list[tuple[float, float, float, float]] = []  # (pair_dry, pair_fuel, pair_thrust, pair_isp)
         lfo_phases: list[tuple[float, float, float, float]] = []
-        for (bp, d, f, t, isp), (_, e, m, bp_tanks) in zip(pair_specs, booster_resolved):
+        for (bp, d, f, t, isp), (_, e, m, bp_tanks, _re, _rm) in zip(pair_specs, booster_resolved):
             is_srb = m.engine_kind == "SolidBooster" and not bp_tanks
             target = srb_phases if is_srb else lfo_phases
             for _ in range(bp.pair_count):
@@ -396,12 +462,20 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
             f"TWR at ignition ({twr_ign:.2f}) is below the minimum ({spec.twr_min:.2f}) for {spec.body}."
         )
 
+    # Each booster instance contributes its bottom engine + tanks + optional
+    # radial cluster of smaller engines. group_size * pair_count gives the
+    # total number of booster instances.
+    booster_cost = 0.0
+    for bp, e, _m, bp_tanks, radial_e, _rm in booster_resolved:
+        instances = bp.group_size * bp.pair_count
+        per_instance = e.cost + sum(g.count * t.cost for g, t in bp_tanks)
+        if radial_e is not None and bp.radial_count > 0:
+            per_instance += bp.radial_count * radial_e.cost
+        booster_cost += instances * per_instance
     cost = (
         sum(g.count * e.cost for g, e, _ in center_engines)
         + sum(g.count * t.cost for g, t in center_tanks)
-        + sum(bp.group_size * bp.pair_count * e.cost for bp, e, _, _ in booster_resolved)
-        + sum(bp.group_size * bp.pair_count * sum(g.count * t.cost for g, t in bp_tanks)
-              for bp, _, _, bp_tanks in booster_resolved)
+        + booster_cost
     )
 
     # --- Dimensions / stack rendering --------------------------------------
