@@ -372,20 +372,21 @@
         </select>
       </label>
       <label>
-        Final payload (t)
+        Re-entry stage mass (t)
         <input type="number" min="0" step="0.1" bind:value={finalPayload} />
+        <small class="field-hint">Capsule + parachute + heat shield + science. <strong>Don't include decouplers</strong> — those go in the per-stage field below.</small>
       </label>
       <label>
-        Final stage bottom caliber
+        Re-entry stage bottom caliber
         <select bind:value={finalCaliberM} onchange={() => (candidatesByIndex = {})}>
           {#each calibers as c}
             <option value={c.diameter_m}>{c.label}</option>
           {/each}
         </select>
+        <small class="field-hint">Diameter where the re-entry stage bolts onto the rocket. 1.25m for a Mk1 pod.</small>
       </label>
       <button onclick={clearLegs} class="ghost">Clear all legs</button>
     </div>
-    <p class="hint">Final caliber = the diameter at which your payload (capsule + decouplers + chutes) bolts onto the rocket. 1.25m fits a Mk1 pod.</p>
     <p class="hint">{templates.find((t) => t.id === selectedTemplateId)?.description ?? ''}</p>
     <ol class="legs">
       {#each legs as leg, idx}
@@ -525,15 +526,16 @@
             {#if stage.is_landing}
               <span class="landing-badge" title="Landing leg — tippy designs (height/diameter > 6) are rejected; > 3 are penalized.">landing</span>
             {/if}
-            <span class="extra-input">
-              <b>Extra mass (decouplers etc.):</b>
+            <span class="extra-input" title="Mass of the decoupler / fairing / structural adapter that connects this stage to the section above (the next-up stage or the re-entry stage). Stays with this stage when the section above separates.">
+              <b>Decoupler above (t):</b>
               <input
                 type="number"
                 step="0.05"
                 min="0"
                 value={extraMass}
                 onchange={(e) => onExtraMassChange(stage, parseFloat((e.target as HTMLInputElement).value) || 0)}
-              /> t
+              />
+              <small class="decoupler-hint">typical: 0.625m=0.02 · 1.25m=0.05 · 1.875m=0.075 · 2.5m=0.4 · 3.75m=0.4</small>
             </span>
           </div>
           {#if !ready}
@@ -716,8 +718,14 @@
     align-items: baseline;
   }
   .stage-stats b { color: #c9d1d9; font-weight: 500; }
-  .extra-input { display: inline-flex; align-items: baseline; gap: 0.4rem; }
+  .extra-input { display: inline-flex; align-items: baseline; gap: 0.4rem; flex-wrap: wrap; }
   .extra-input input { width: 80px; margin: 0; padding: 0.15rem 0.35rem; }
+  .decoupler-hint { color: #6e7681; font-size: 0.72rem; }
+  .field-hint {
+    display: block; color: #6e7681; font-size: 0.78rem;
+    font-weight: normal; margin-top: 0.25rem; line-height: 1.35;
+  }
+  .field-hint strong { color: #c9d1d9; }
   .throttle-badge {
     background: #2d1f1f; color: #f0c674; border: 1px solid #6c4413;
     padding: 0.05rem 0.4rem; border-radius: 3px; font-size: 0.75rem;
