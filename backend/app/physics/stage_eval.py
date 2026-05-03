@@ -23,19 +23,26 @@ from app.models.stage import (
     BoosterPair,
     EngineGroup,
     Environment,
+    StackElementKind,
     StageEvaluation,
     StageInput,
     TankGroup,
 )
+from app.physics.calibers import diameter_for_part, diameter_for_profile
 
 from .bodies import G0, gravity
 
 
 def _select_mode(engine: Engine, mode_id: str | None) -> EngineMode:
-    if mode_id is None:
-        return engine.modes[0]
+    if mode_id is not None:
+        for m in engine.modes:
+            if m.mode_id == mode_id:
+                return m
+    # No mode_id requested: prefer the first non-air-breathing mode so
+    # multi-mode engines (RAPIER's closed-cycle, Panther's wet, etc.) don't
+    # silently fall back to a jet mode that produces no thrust in vacuum.
     for m in engine.modes:
-        if m.mode_id == mode_id:
+        if not m.is_air_breathing:
             return m
     return engine.modes[0]
 
@@ -196,10 +203,11 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         per_booster_engine_fuel, per_booster_engine_dry = _engine_fuel_and_dry(e, m, 1, densities)
         per_booster_tank_dry = _tank_dry(bp_tanks)
         per_booster_tank_fuel = _tank_fuel(bp_tanks, densities, consumed)
-        # 2 boosters per pair.
-        pair_dry = 2 * (per_booster_engine_dry + per_booster_tank_dry)
-        pair_fuel = 2 * (per_booster_engine_fuel + per_booster_tank_fuel)
-        pair_thrust = 2 * m.max_thrust_kn
+        # `group_size` boosters per group (2=pair, 3=trio, etc.).
+        gs = bp.group_size
+        pair_dry = gs * (per_booster_engine_dry + per_booster_tank_dry)
+        pair_fuel = gs * (per_booster_engine_fuel + per_booster_tank_fuel)
+        pair_thrust = gs * m.max_thrust_kn
         pair_isp = _isp_at_env(m, spec.environment)
         pair_specs.append((bp, pair_dry, pair_fuel, pair_thrust, pair_isp))
 
@@ -245,7 +253,7 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         for g, _, m in center_engines
     )
     booster_thrust_for_twr = sum(
-        bp.pair_count * 2 * _thrust_at_pressure(m, twr_pressure)
+        bp.pair_count * bp.group_size * _thrust_at_pressure(m, twr_pressure)
         for bp, _, m, _ in booster_resolved
     )
     total_thrust_for_twr = center_thrust_for_twr + booster_thrust_for_twr
@@ -391,10 +399,75 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
     cost = (
         sum(g.count * e.cost for g, e, _ in center_engines)
         + sum(g.count * t.cost for g, t in center_tanks)
-        + sum(2 * bp.pair_count * e.cost for bp, e, _, _ in booster_resolved)
-        + sum(2 * bp.pair_count * sum(g.count * t.cost for g, t in bp_tanks)
+        + sum(bp.group_size * bp.pair_count * e.cost for bp, e, _, _ in booster_resolved)
+        + sum(bp.group_size * bp.pair_count * sum(g.count * t.cost for g, t in bp_tanks)
               for bp, _, _, bp_tanks in booster_resolved)
     )
+
+    # --- Dimensions / stack rendering --------------------------------------
+    # Derive top/bottom diameters and length directly from the spec's parts so
+    # /api/evaluate produces honest dimensions without an external top_diam.
+    # The bottom of the rocket = the bottom-mounted engine's caliber. The top
+    # is the first tank's diameter (or the adapter's wider profile if the
+    # topmost tank is an adapter); falling back to engine caliber when the
+    # stage has no tanks (rare — SRB-only).
+    primary_bottom_engine = next(
+        (e for _, e, _ in center_engines if diameter_for_part(e.bulkhead_profiles) > 0),
+        center_engines[0][1],
+    )
+    bottom_diameter_m = diameter_for_part(primary_bottom_engine.bulkhead_profiles)
+
+    stack: list[StackElementKind] = []
+    total_length_m = 0.0
+    seen_diams: list[float] = []
+    if bottom_diameter_m > 0:
+        seen_diams.append(bottom_diameter_m)
+
+    # Top of stack = the topmost (first) tank's diameter, with adapter-aware
+    # logic so an adapter sitting at top reports its WIDER profile as the top.
+    top_diameter_m = bottom_diameter_m
+    if center_tanks:
+        first_tank = center_tanks[0][1]
+        first_diam = diameter_for_part(first_tank.bulkhead_profiles)
+        if first_tank.is_adapter:
+            adapter_profiles = [
+                diameter_for_profile(p)
+                for p in first_tank.bulkhead_profiles
+                if diameter_for_profile(p) > 0
+            ]
+            if adapter_profiles:
+                first_diam = max(adapter_profiles)
+        if first_diam > 0:
+            top_diameter_m = first_diam
+
+    # Build the stack list (top→bottom): payload, tanks (in spec order), engine.
+    stack.append(StackElementKind(
+        kind="payload", title="Payload", count=1,
+        diameter_m=top_diameter_m, length_m=0.0,
+    ))
+    for tg, t in center_tanks:
+        d = diameter_for_part(t.bulkhead_profiles)
+        kind = "adapter" if t.is_adapter else "tank"
+        stack.append(StackElementKind(
+            kind=kind, title=t.title, count=tg.count,
+            part_id=t.part_id, diameter_m=d, length_m=t.length_m,
+        ))
+        total_length_m += tg.count * t.length_m
+        if d > 0:
+            seen_diams.append(d)
+    # Each engine group contributes its share of length. For multi-engine
+    # bottom plates we'd add the plate's length; we don't model that yet, so
+    # multi-engine groups just add the engines' own lengths summed.
+    for g, e, _ in center_engines:
+        stack.append(StackElementKind(
+            kind="engine", title=e.title, count=g.count,
+            part_id=e.part_id, diameter_m=diameter_for_part(e.bulkhead_profiles),
+            length_m=e.length_m,
+        ))
+        total_length_m += g.count * e.length_m
+
+    widest_diam = max((d for d in seen_diams if d > 0), default=0.0)
+    aspect_ratio = total_length_m / widest_diam if widest_diam > 0 else 0.0
 
     return StageEvaluation(
         name=spec.name,
@@ -409,5 +482,10 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
         twr_at_burnout=twr_burn,
         burn_time_s=burn_time,
         cost=cost,
+        length_m=total_length_m,
+        top_diameter_m=top_diameter_m,
+        bottom_diameter_m=bottom_diameter_m,
+        aspect_ratio=aspect_ratio,
+        stack=stack,
         warnings=warnings,
     )

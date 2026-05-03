@@ -32,9 +32,9 @@ from app.models.stage import (
     StageInput,
     TankGroup,
 )
-from app.physics.bodies import G0
+from app.physics.bodies import G0, gravity
 from app.physics.calibers import diameter_for_part, diameter_for_profile
-from app.physics.stage_eval import _pressure_for_env, evaluate_stage
+from app.physics.stage_eval import _pressure_for_env, _thrust_at_pressure, evaluate_stage
 
 
 @dataclass(frozen=True)
@@ -443,24 +443,30 @@ def generate_candidates(
         eng_diam = _engine_diameter(engine)
         top_diam = req.top_caliber_m
 
-        # When caliber matters, an engine without a stack profile (i.e. a
-        # purely radial / surface-attach engine like the Twitch) can't be
-        # the main stack engine. Skip it; Phase 5 may resurrect it as a
-        # radial booster.
-        if top_diam > 0 and eng_diam <= 0:
+        # Radial-only engines (Thud, Spider, Twitch — no stack profile) can
+        # never be a sensible solo center engine; a single Thud bolted to
+        # nothing is physically nonsense. They only belong in the booster
+        # slot (the asparagus pipeline picks them up from there).
+        if eng_diam <= 0:
             continue
 
-        # Determine adapter set: same caliber → no adapter; different caliber →
-        # need an adapter that bridges (top_diam, eng_diam). If none, skip engine.
-        adapter_options: list[Tank | None]
+        # Determine layout options: same caliber → no adapter; different caliber →
+        # bridge with an adapter (tanks at engine caliber) OR — if the engine is
+        # SMALLER than the top caliber — skip the adapter and let the engine
+        # bolt onto the lowest top-caliber tank's bottom node directly. The
+        # latter option is what KSP players use when an adapter isn't unlocked.
+        caliber_options: list[tuple[float, Tank | None]] = []
         if top_diam <= 0 or eng_diam <= 0 or eng_diam == top_diam:
-            adapter_options = [None]  # no adapter needed
+            caliber_options.append((eng_diam if eng_diam > 0 else top_diam, None))
         else:
             pair = (min(top_diam, eng_diam), max(top_diam, eng_diam))
-            ads = adapters_by_pair.get(pair, [])
-            if not ads:
-                continue  # no way to bridge with allowed parts
-            adapter_options = list(ads)
+            for ad in adapters_by_pair.get(pair, []):
+                caliber_options.append((eng_diam, ad))
+            if eng_diam < top_diam:
+                # No-adapter "going-down" option: tanks at top caliber.
+                caliber_options.append((top_diam, None))
+        if not caliber_options:
+            continue  # going UP with no adapter available
 
         if mode.engine_kind == "SolidBooster":
             # SRBs ship with built-in fuel; just try each count.
@@ -482,11 +488,10 @@ def generate_candidates(
                     candidates.append(cand)
             continue
 
-        eng_tanks = _tanks_for_caliber(eng_diam, mode)
-
         for n in ENGINE_COUNTS:
             engine_dry = n * engine.mass_t
-            for adapter in adapter_options:
+            for tank_caliber, adapter in caliber_options:
+                eng_tanks = _tanks_for_caliber(tank_caliber, mode)
                 # Adapter contributes its own dry + fuel.
                 adapter_dry = adapter.dry_mass_t if adapter else 0.0
                 adapter_fuel = (
@@ -681,6 +686,572 @@ def generate_candidates(
 
 def _resolve_engine_for_id(catalog: PartCatalog, part_id: str) -> Engine:
     return next(e for e in catalog.engines if e.part_id == part_id)
+
+
+# =============================================================================
+# Max-ΔV mode (mirrors the spreadsheet workflow):
+#   Given payload + TWR min + caliber + env + body, find the engine + tank
+#   configuration that MAXIMIZES achievable ΔV while satisfying TWR ≥ min and
+#   aspect ≤ cap. There is NO ΔV target — pile on tanks until TWR pins.
+#
+# Pure analytical solution per (engine, count) for the no-booster case:
+#   wet_mass = payload + n·m_engine + tanks_dry + fuel
+#   For ratio-r LFO tanks (stock 1/9): tanks_dry = fuel × r/(1-r) ≈ fuel/8
+#   TWR ≥ τ ⟺ thrust ≥ τ·g_local·wet_mass
+#       → fuel ≤ (thrust/(τ·g_local) − payload − n·m_engine) × (1−r)
+#   Then ΔV = Isp·g₀·ln(wet/(wet − fuel)).
+# We then snap fuel to a discrete tank packing and reverify constraints.
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class MaxDvRequirements:
+    """Per-stage inputs for the max-ΔV optimizer.
+
+    No ΔV target — the optimizer picks the design that maximizes ΔV under
+    the TWR + aspect + caliber constraints. The user reads the resulting
+    ΔV off the candidate and decides if the rocket has enough.
+
+    `dv_min` is an OPTIONAL floor: configurations producing less ΔV are
+    discarded. Default 0 = no floor (full sweep). Useful when the user
+    knows the stage needs at least N m/s and wants to skip ant-class
+    micro-engines that can't get there.
+    """
+    payload_t: float
+    twr_min: float
+    environment: str
+    body: str = "kerbin"
+    forbid_throttle_locked: bool = False
+    top_caliber_m: float = 0.0
+    is_landing: bool = False
+    allow_asparagus: bool = False
+    dv_min: float = 0.0
+
+
+@dataclass
+class MaxDvCandidate:
+    """One concrete (engine, count, tanks, optional boosters) and its evaluated stats."""
+    spec: StageInput
+    evaluation: StageEvaluation
+    dv_per_wet: float
+
+
+_TANK_DRY_OVER_FUEL = 1.0 / 8.0  # stock LFO tanks: dry/(dry+fuel) = 1/9 → dry/fuel = 1/8
+
+
+def _max_fuel_for_twr(
+    payload_plus_engine_t: float,
+    thrust_kn_at_twr_pressure: float,
+    twr_min: float,
+    g_local: float,
+) -> float:
+    """Closed-form: max fuel mass (tons) such that TWR at ignition ≥ twr_min,
+    assuming stock 1/9-ratio LFO tanks (fuel dominates dry mass at 8:1)."""
+    if twr_min <= 0:
+        return float("inf")
+    # thrust_N = thrust_kn × 1000; mass in tons; g_local in m/s²
+    # TWR = thrust_N / (wet_mass_kg × g_local) = thrust_kn / (wet_t × g_local)
+    # wet_t ≤ thrust_kn / (twr_min × g_local)
+    max_wet = thrust_kn_at_twr_pressure / (twr_min * g_local)
+    fuel_capacity = max_wet - payload_plus_engine_t
+    if fuel_capacity <= 0:
+        return 0.0
+    # fuel + tanks_dry = fuel × (1 + 1/8) = fuel × 9/8
+    # so fuel ≤ fuel_capacity × 8/9
+    return fuel_capacity * (1.0 - _TANK_DRY_OVER_FUEL / (1 + _TANK_DRY_OVER_FUEL))
+
+
+def generate_max_dv_candidates(
+    req: MaxDvRequirements,
+    catalog: PartCatalog,
+    *,
+    allowed_engines: set[str] | None = None,
+    allowed_tanks: set[str] | None = None,
+    top_k: int = 5,
+) -> list[MaxDvCandidate]:
+    """Find top-K (engine, tanks) configurations that MAXIMIZE ΔV under
+    the TWR + caliber + aspect constraints.
+
+    Strategy per engine:
+      1. Closed-form solve for max fuel mass that keeps TWR ≥ twr_min.
+      2. Greedy-pack tanks for that fuel target (largest tank first).
+      3. Evaluate the snapped stage exactly (Tsiolkovsky + TWR check).
+      4. If aspect > 6 in landing mode, peel back tanks until aspect fits.
+    Then sort across engines by ΔV.
+    """
+    eligible_engines = [
+        e for e in catalog.engines
+        if _engine_is_usable(e, req.environment)
+        and (allowed_engines is None or e.part_id in allowed_engines)
+        and not (req.forbid_throttle_locked and _select_mode(e).throttle_locked)
+    ]
+    eligible_tanks = [
+        t for t in catalog.tanks
+        if allowed_tanks is None or t.part_id in allowed_tanks
+    ]
+    densities = catalog.densities
+    g_local = gravity(req.body)
+    twr_pressure = 1.0 if req.environment in ("atm", "atm_to_vac") else 0.0
+
+    candidates: list[MaxDvCandidate] = []
+
+    # Adapter pool for caliber transitions (same logic as existing path).
+    adapters_by_pair: dict[tuple[float, float], list[Tank]] = {}
+    for t in eligible_tanks:
+        if not t.is_adapter:
+            continue
+        diams = sorted({diameter_for_profile(p) for p in t.bulkhead_profiles if diameter_for_profile(p) > 0})
+        for i in range(len(diams)):
+            for j in range(i + 1, len(diams)):
+                adapters_by_pair.setdefault((diams[i], diams[j]), []).append(t)
+
+    def _tanks_for_caliber(diam: float, mode: EngineMode) -> list[Tank]:
+        if diam <= 0:
+            return [t for t in eligible_tanks if not t.is_adapter and _tank_supplies(t, _engine_compatible_resources(mode))]
+        return [
+            t for t in eligible_tanks
+            if not t.is_adapter
+            and diameter_for_part(t.bulkhead_profiles) == diam
+            and _tank_supplies(t, _engine_compatible_resources(mode))
+        ]
+
+    for engine in eligible_engines:
+        mode = _select_mode(engine)
+        eng_diam = diameter_for_part(engine.bulkhead_profiles)
+        top_diam = req.top_caliber_m
+
+        # Radial-only engines (Thud, Spider, Twitch) never make sense as a
+        # solo center engine — they belong in the booster slot. The asparagus
+        # pipeline below picks them up from there.
+        if eng_diam <= 0:
+            continue
+        # Build (tank_caliber, adapter) options. When the engine is SMALLER than
+        # the stage's top caliber, the user can either bridge with an adapter
+        # (tanks at eng_diam) or skip it (tanks at top_diam, engine attaches
+        # directly to the lowest tank's bottom node — KSP allows this and the
+        # user explicitly wants this option for parts they haven't unlocked an
+        # adapter for yet).
+        caliber_options: list[tuple[float, Tank | None]] = []
+        if top_diam <= 0 or eng_diam <= 0 or eng_diam == top_diam:
+            caliber_options.append((eng_diam if eng_diam > 0 else top_diam, None))
+        else:
+            pair = (min(top_diam, eng_diam), max(top_diam, eng_diam))
+            for ad in adapters_by_pair.get(pair, []):
+                caliber_options.append((eng_diam, ad))
+            if eng_diam < top_diam:
+                # No-adapter "going-down" option: tanks at top caliber, engine
+                # attaches to the lowest tank's bottom node.
+                caliber_options.append((top_diam, None))
+        if not caliber_options:
+            continue  # going UP in caliber with no adapter available
+
+        # SRBs: built-in fuel is fixed. Just evaluate at count=1 (and 2, 3, ...).
+        if mode.engine_kind == "SolidBooster":
+            for n in (1, 2, 3, 4, 6):
+                if top_diam > 0 and eng_diam > 0 and eng_diam != top_diam:
+                    continue
+                spec = StageInput(
+                    name=f"{engine.title} x{n}",
+                    engines=[EngineGroup(engine_part_id=engine.part_id, count=n)],
+                    tanks=[],
+                    payload_t=req.payload_t,
+                    environment=req.environment,  # type: ignore[arg-type]
+                    body=req.body,
+                    twr_min=req.twr_min,
+                )
+                try:
+                    eval_ = evaluate_stage(spec, catalog)
+                except (ValueError, KeyError):
+                    continue
+                # SRBs: TWR is computed at twr_pressure already by the evaluator.
+                if eval_.twr_at_ignition < req.twr_min:
+                    continue
+                _annotate_dimensions(eval_, spec, catalog, top_diam, eng_diam, None)
+                if req.is_landing and eval_.aspect_ratio > LANDING_ASPECT_HARD_REJECT:
+                    continue
+                if eval_.dv_m_s <= 0:
+                    continue
+                dv_per_wet = eval_.dv_m_s / eval_.wet_mass_t if eval_.wet_mass_t > 0 else 0
+                candidates.append(MaxDvCandidate(spec=spec, evaluation=eval_, dv_per_wet=dv_per_wet))
+            continue
+
+        wanted = _engine_compatible_resources(mode)
+
+        for tank_caliber, adapter in caliber_options:
+            eng_tanks = _tanks_for_caliber(tank_caliber, mode)
+            if not eng_tanks:
+                continue
+            adapter_dry = adapter.dry_mass_t if adapter else 0.0
+            adapter_fuel = (
+                _tank_fuel_mass(adapter, densities, wanted) if adapter else 0.0
+            )
+            n = 1  # ENGINE_COUNTS = (1,) for center engines
+            engine_dry = n * engine.mass_t
+            payload_plus_engine = req.payload_t + engine_dry + adapter_dry
+            engine_thrust_at_twr = n * _thrust_at_pressure(mode, twr_pressure)
+
+            # Closed-form fuel cap from TWR constraint.
+            max_fuel_total = _max_fuel_for_twr(
+                payload_plus_engine, engine_thrust_at_twr, req.twr_min, g_local
+            )
+            # Account for fuel already provided by adapter.
+            max_fuel_main_tanks = max(0.0, max_fuel_total - adapter_fuel)
+            if max_fuel_main_tanks <= 0 and adapter_fuel <= 0:
+                continue  # engine can't even lift the payload at this TWR
+
+            # Snap to a tank packing at or below the cap. Greedy-largest-first
+            # gives min part count; we then back off if aspect cap would fail.
+            packs = _candidate_tank_packs(max_fuel_main_tanks, eng_tanks, densities, wanted, max_packs=3)
+            if not packs and max_fuel_main_tanks > 0:
+                # Even the smallest tank exceeds the budget — try with a bare
+                # adapter (zero main tanks) if that's what's available.
+                packs = [[]]
+
+            for pack in packs:
+                # Snap pack down: keep removing biggest tank if any constraint fails.
+                # In practice for greedy-largest-first the pack is at-or-just-above target,
+                # so it should already be near the limit.
+                tank_groups = [TankGroup(tank_part_id=t.part_id, count=c) for t, c in pack]
+                if adapter is not None:
+                    tank_groups = [TankGroup(tank_part_id=adapter.part_id, count=1)] + tank_groups
+
+                spec = StageInput(
+                    name=f"{engine.title}",
+                    engines=[EngineGroup(engine_part_id=engine.part_id, count=n)],
+                    tanks=tank_groups,
+                    payload_t=req.payload_t,
+                    environment=req.environment,  # type: ignore[arg-type]
+                    body=req.body,
+                    twr_min=req.twr_min,
+                )
+                try:
+                    eval_ = evaluate_stage(spec, catalog)
+                except (ValueError, KeyError):
+                    continue
+                # Iteratively peel tanks until BOTH constraints hold:
+                #   1. TWR ≥ twr_min   (back off if pack pushes past the TWR cap)
+                #   2. aspect ≤ 6      (landing-mode ONLY — back off long stacks)
+                current_pack = list(pack)
+                accepted = None
+                for _peel in range(40):  # bounded iterations
+                    tank_groups = [TankGroup(tank_part_id=t.part_id, count=c) for t, c in current_pack]
+                    if adapter is not None:
+                        tank_groups = [TankGroup(tank_part_id=adapter.part_id, count=1)] + tank_groups
+                    spec = StageInput(
+                        name=f"{engine.title}",
+                        engines=[EngineGroup(engine_part_id=engine.part_id, count=n)],
+                        tanks=tank_groups,
+                        payload_t=req.payload_t,
+                        environment=req.environment,  # type: ignore[arg-type]
+                        body=req.body,
+                        twr_min=req.twr_min,
+                    )
+                    try:
+                        eval_ = evaluate_stage(spec, catalog)
+                    except (ValueError, KeyError):
+                        break
+                    _annotate_dimensions(eval_, spec, catalog, top_diam, eng_diam, adapter)
+                    twr_ok = eval_.twr_at_ignition >= req.twr_min * 0.999
+                    aspect_ok = (
+                        not req.is_landing or eval_.aspect_ratio <= LANDING_ASPECT_HARD_REJECT
+                    )
+                    if twr_ok and aspect_ok:
+                        accepted = (spec, eval_)
+                        break
+                    # Peel: prefer to drop the LONGEST tank type (helps aspect)
+                    # if that's the binding constraint; otherwise drop the
+                    # heaviest-fuel tank (helps TWR).
+                    if not current_pack:
+                        break
+                    if not aspect_ok and req.is_landing:
+                        # Find tank with greatest length × count contribution.
+                        idx = max(
+                            range(len(current_pack)),
+                            key=lambda i: current_pack[i][0].length_m * current_pack[i][1],
+                        )
+                    else:
+                        # TWR-failing: drop the heaviest-fuel tank.
+                        idx = max(
+                            range(len(current_pack)),
+                            key=lambda i: _tank_fuel_mass(current_pack[i][0], densities, wanted) * current_pack[i][1],
+                        )
+                    t, c = current_pack[idx]
+                    if c > 1:
+                        current_pack[idx] = (t, c - 1)
+                    else:
+                        current_pack.pop(idx)
+                if accepted is None:
+                    continue
+                spec, eval_ = accepted
+                if eval_.dv_m_s <= 0:
+                    continue
+                dv_per_wet = eval_.dv_m_s / eval_.wet_mass_t if eval_.wet_mass_t > 0 else 0
+                candidates.append(MaxDvCandidate(spec=spec, evaluation=eval_, dv_per_wet=dv_per_wet))
+
+    # --- Multi-engine center stack -------------------------------------------
+    # 1 bottom-mounted engine + N surface-attached radial engines sharing the
+    # main tank's fuel (no decouplers, no separate booster tanks). All
+    # engines fire together, drain together, drop together when the stage
+    # is jettisoned. Classic example: Reliant core with 4× Thud radials.
+    radial_candidates = [
+        e for e in eligible_engines
+        if e.surface_attachable
+        and not _select_mode(e).is_air_breathing
+        and _select_mode(e).engine_kind == "LiquidFuel"
+        # SRBs would burn their built-in fuel ignoring the main tank, so they
+        # don't really "share fuel" — they belong in the asparagus pipeline.
+    ]
+    for center_engine in eligible_engines:
+        center_mode = _select_mode(center_engine)
+        if center_mode.engine_kind == "SolidBooster":
+            continue
+        eng_diam = diameter_for_part(center_engine.bulkhead_profiles)
+        top_diam = req.top_caliber_m
+        if eng_diam <= 0:
+            continue  # need a stack engine for the bottom mount
+        if top_diam > 0 and eng_diam != top_diam:
+            continue  # the no-adapter caliber path covers this elsewhere
+        eng_tanks = _tanks_for_caliber(eng_diam, center_mode)
+        if not eng_tanks:
+            continue
+        wanted = _engine_compatible_resources(center_mode)
+        center_thrust_at_twr = _thrust_at_pressure(center_mode, twr_pressure)
+
+        for radial_eng in radial_candidates:
+            if radial_eng.part_id == center_engine.part_id:
+                continue
+            radial_mode = _select_mode(radial_eng)
+            radial_diam = diameter_for_part(radial_eng.bulkhead_profiles)
+            if radial_diam > 0 and radial_diam > eng_diam:
+                continue  # don't strap engines bigger than the core radially
+            for n_radial in (3, 4, 6, 8):
+                radial_thrust_at_twr = n_radial * _thrust_at_pressure(radial_mode, twr_pressure)
+                total_thrust_at_twr = center_thrust_at_twr + radial_thrust_at_twr
+                engine_dry = center_engine.mass_t + n_radial * radial_eng.mass_t
+                max_fuel = _max_fuel_for_twr(
+                    req.payload_t + engine_dry, total_thrust_at_twr, req.twr_min, g_local,
+                )
+                if max_fuel <= 0:
+                    continue
+                packs = _candidate_tank_packs(
+                    max_fuel, eng_tanks, densities, wanted, max_packs=1,
+                )
+                if not packs:
+                    continue
+                pack = packs[0]
+                tank_groups = [TankGroup(tank_part_id=t.part_id, count=c) for t, c in pack]
+                spec = StageInput(
+                    name=f"{center_engine.title} + {n_radial}× radial {radial_eng.title}",
+                    engines=[
+                        EngineGroup(engine_part_id=center_engine.part_id, count=1),
+                        EngineGroup(
+                            engine_part_id=radial_eng.part_id,
+                            count=n_radial,
+                            layout="radial_strut",
+                        ),
+                    ],
+                    tanks=tank_groups,
+                    payload_t=req.payload_t,
+                    environment=req.environment,  # type: ignore[arg-type]
+                    body=req.body,
+                    twr_min=req.twr_min,
+                )
+                try:
+                    eval_ = evaluate_stage(spec, catalog)
+                except (ValueError, KeyError):
+                    continue
+                if eval_.dv_m_s <= 0:
+                    continue
+                if eval_.twr_at_ignition < req.twr_min * 0.999:
+                    continue
+                if req.is_landing and eval_.aspect_ratio > LANDING_ASPECT_HARD_REJECT:
+                    continue
+                dv_per_wet = eval_.dv_m_s / eval_.wet_mass_t if eval_.wet_mass_t > 0 else 0
+                candidates.append(
+                    MaxDvCandidate(spec=spec, evaluation=eval_, dv_per_wet=dv_per_wet)
+                )
+
+    # --- Asparagus variants ---------------------------------------------------
+    # Radial booster pairs (LFO with crossfeed or SRBs that drop together).
+    # Booster engines include radial-only LFO (Thud, Spider, Twitch — eng_diam=0
+    # but surface_attachable, attached via decoupler) and surface-attachable
+    # SRBs with meaningful built-in fuel.
+    if req.allow_asparagus:
+        booster_engines = [
+            e for e in eligible_engines
+            if not _select_mode(e).is_air_breathing
+            and (
+                (_select_mode(e).engine_kind == "SolidBooster"
+                 and e.surface_attachable
+                 and e.builtin_fuel.get("SolidFuel", 0) >= 100)
+                or _select_mode(e).engine_kind == "LiquidFuel"
+            )
+        ]
+        # Per booster engine: largest matching LFO tank (radial-only engines
+        # with no stack profile fall back to small stack tanks). SRBs use no
+        # extra tanks (built-in fuel).
+        booster_choices: list[tuple[Engine, list[TankGroup]]] = []
+        for be in booster_engines:
+            bm = _select_mode(be)
+            if bm.engine_kind == "SolidBooster":
+                booster_choices.append((be, []))
+                continue
+            bdiam = diameter_for_part(be.bulkhead_profiles)
+            if bdiam <= 0:
+                # Radial-only LFO (Thud, Spider, Twitch): use the smallest
+                # available LFO stack tank as the booster's fuel.
+                compat = [
+                    t for t in eligible_tanks
+                    if not t.is_adapter
+                    and diameter_for_part(t.bulkhead_profiles) in (0.625, 1.25)
+                    and _tank_supplies(t, _engine_compatible_resources(bm))
+                ]
+            else:
+                compat = [
+                    t for t in eligible_tanks
+                    if not t.is_adapter
+                    and diameter_for_part(t.bulkhead_profiles) == bdiam
+                    and _tank_supplies(t, _engine_compatible_resources(bm))
+                ]
+            if not compat:
+                continue
+            largest = max(
+                compat,
+                key=lambda t: _tank_fuel_mass(t, densities, _engine_compatible_resources(bm)),
+            )
+            booster_choices.append((be, [TankGroup(tank_part_id=largest.part_id, count=1)]))
+
+        # For each (center engine, booster_engine, n_pairs), build a candidate.
+        # Pair counts cover 2/4/6/8 radial engines (the standard KSP symmetry
+        # set). Center fuel is packed at a few fractions of the TWR-cap so
+        # the optimizer sees both "small core + heavy boost" and "big core +
+        # light boost" variants.
+        for engine in eligible_engines:
+            mode = _select_mode(engine)
+            if mode.engine_kind == "SolidBooster":
+                continue  # SRB as center is rare
+            eng_diam = diameter_for_part(engine.bulkhead_profiles)
+            top_diam = req.top_caliber_m
+            if eng_diam <= 0:
+                continue  # radial — already a booster
+            if top_diam > 0 and eng_diam != top_diam:
+                continue  # adapter + asparagus is a v2 combo
+            eng_tanks_compat = _tanks_for_caliber(eng_diam, mode)
+            if not eng_tanks_compat:
+                continue
+            wanted = _engine_compatible_resources(mode)
+
+            n_center = 1
+            center_dry = n_center * engine.mass_t
+            center_thrust_at_twr = n_center * _thrust_at_pressure(mode, twr_pressure)
+
+            # Center fuel cap from CENTER thrust alone — boosters add extra
+            # thrust at ignition, so real TWR will exceed the floor.
+            max_center_fuel = _max_fuel_for_twr(
+                req.payload_t + center_dry, center_thrust_at_twr, req.twr_min, g_local,
+            )
+            if max_center_fuel <= 0:
+                continue
+
+            for fuel_frac in (0.4, 0.7):
+                center_target = max_center_fuel * fuel_frac
+                packs = _candidate_tank_packs(
+                    center_target, eng_tanks_compat, densities, wanted, max_packs=1,
+                )
+                if not packs:
+                    continue
+                pack = packs[0]
+                tank_groups = [TankGroup(tank_part_id=t.part_id, count=c) for t, c in pack]
+
+                for booster_eng, booster_tanks in booster_choices:
+                    # Sensibility filter: stack-attach boosters bigger than the
+                    # center engine are absurd to build (mounting 8× Skippers
+                    # around a Reliant doesn't fit). Radial-only engines
+                    # (eng_diam=0 like Thud/Spider/Twitch) are always allowed.
+                    booster_diam = diameter_for_part(booster_eng.bulkhead_profiles)
+                    if booster_diam > 0 and booster_diam > eng_diam:
+                        continue
+                    # Symmetry sweep: covers the standard KSP radial counts
+                    # 2/3/4/6/8. Each tuple is (pair_count, group_size); total
+                    # radial engines = pair_count * group_size. Asparagus uses
+                    # group-by-group sequential drops for crossfeed engines
+                    # and simultaneous drops for SRBs.
+                    for n_pairs, group_size in (
+                        (1, 2),  # 2 radials
+                        (1, 3),  # 3 radials (single trio)
+                        (2, 2),  # 4 radials
+                        (3, 2),  # 6 radials
+                        (4, 2),  # 8 radials
+                    ):
+                        n_radial = n_pairs * group_size
+                        spec = StageInput(
+                            name=f"{engine.title} + {n_radial}× radial {booster_eng.title}",
+                            engines=[EngineGroup(engine_part_id=engine.part_id, count=n_center)],
+                            tanks=tank_groups,
+                            boosters=[BoosterPair(
+                                engine_part_id=booster_eng.part_id,
+                                tanks=booster_tanks,
+                                pair_count=n_pairs,
+                                group_size=group_size,
+                                asparagus=True,
+                            )],
+                            payload_t=req.payload_t,
+                            environment=req.environment,  # type: ignore[arg-type]
+                            body=req.body,
+                            twr_min=req.twr_min,
+                        )
+                        try:
+                            eval_ = evaluate_stage(spec, catalog)
+                        except (ValueError, KeyError):
+                            continue
+                        if eval_.dv_m_s <= 0:
+                            continue
+                        if eval_.twr_at_ignition < req.twr_min * 0.999:
+                            continue
+                        _annotate_dimensions(eval_, spec, catalog, top_diam, eng_diam, None)
+                        if req.is_landing and eval_.aspect_ratio > LANDING_ASPECT_HARD_REJECT:
+                            continue
+                        dv_per_wet = (
+                            eval_.dv_m_s / eval_.wet_mass_t if eval_.wet_mass_t > 0 else 0
+                        )
+                        candidates.append(
+                            MaxDvCandidate(spec=spec, evaluation=eval_, dv_per_wet=dv_per_wet)
+                        )
+
+    # Sort by ΔV-per-wet-mass descending: the user's stated heuristic for
+    # "best engine choice given the payload". Most-efficient picks float to
+    # the top; heavier asparagus/booster rigs sink unless they're paying for
+    # their dead weight in raw ΔV.
+    #
+    # Dedupe by (center engine, radial cluster, booster ENGINE). Different
+    # booster engines stay distinct, but pair_count / group_size variants of
+    # the same booster engine collapse to whichever produced the highest
+    # ΔV/wet — the user asked for ONE booster config per center stack
+    # config, picked for efficiency, rather than five variants per row.
+    candidates.sort(key=lambda c: -c.dv_per_wet)
+    seen: set[tuple] = set()
+    out: list[MaxDvCandidate] = []
+    for c in candidates:
+        # Optional ΔV floor: skip configurations that can't deliver enough
+        # total ΔV. The user sets this when a stage has a known minimum
+        # (e.g. 800 m/s for a Mun transfer leg) and wants the table to
+        # focus on viable picks.
+        if req.dv_min > 0 and c.evaluation.dv_m_s < req.dv_min:
+            continue
+        center_id = c.spec.engines[0].engine_part_id
+        radial_sig = tuple(
+            (e.engine_part_id, e.count) for e in c.spec.engines[1:]
+        )
+        # Only the booster ENGINE id matters for dedup; counts collapse.
+        booster_engines = tuple(sorted(bp.engine_part_id for bp in c.spec.boosters))
+        key = (center_id, radial_sig, booster_engines)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+        if len(out) >= top_k:
+            break
+    return out
 
 
 # Reject candidates that overshoot dV by more than this. The user explicitly

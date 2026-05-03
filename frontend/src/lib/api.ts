@@ -124,7 +124,8 @@ export interface BoosterPair {
   engine_part_id: string;
   mode_id?: string | null;
   tanks: TankGroup[];
-  pair_count: number;
+  pair_count: number;     // number of symmetric groups (each `group_size` boosters)
+  group_size?: number;    // boosters per group; default 2 (=pair), 3 (=trio), etc.
   asparagus: boolean;
 }
 
@@ -212,6 +213,43 @@ export async function getCandidates(req: CandidateRequest): Promise<CandidateRes
   if (!r.ok) {
     const err = await r.json().catch(() => ({ detail: r.statusText }));
     throw new Error(err.detail || `POST /api/candidates: ${r.status}`);
+  }
+  return r.json();
+}
+
+// Max-ΔV mode: given (payload, TWR min, caliber, body, env), return engines
+// ranked by max ΔV achievable under the constraints. Mirrors the spreadsheet
+// workflow — no ΔV target.
+export interface MaxDvRequest {
+  payload_t: number;
+  twr_min: number;
+  environment: Environment;
+  body: string;
+  allowed_engines?: string[] | null;
+  allowed_tanks?: string[] | null;
+  forbid_throttle_locked?: boolean;
+  top_caliber_m?: number;
+  is_landing?: boolean;
+  allow_asparagus?: boolean;
+  dv_min?: number;       // 0 (default) = no floor; otherwise drop candidates below this ΔV
+  top_k?: number;
+}
+
+export interface MaxDvResponse {
+  spec: StageInput;
+  evaluation: StageEvaluation;
+  dv_per_wet: number;
+}
+
+export async function getMaxDvCandidates(req: MaxDvRequest): Promise<MaxDvResponse[]> {
+  const r = await fetch('/api/max_dv_candidates', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(req)
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: r.statusText }));
+    throw new Error(err.detail || `POST /api/max_dv_candidates: ${r.status}`);
   }
   return r.json();
 }

@@ -35,25 +35,30 @@ class TankGroup(BaseModel):
 
 
 class BoosterPair(BaseModel):
-    """One radial booster pair attached to the central stage.
+    """One symmetric radial booster group attached to the central stage.
 
-    Each `pair_count` represents two identical boosters mounted symmetrically
-    on either side of the central stack. Each booster is one engine
-    (`engine_part_id`) plus its own tank stack (`tanks`). All pairs in a
-    stage are identical.
+    Each "pair" actually represents `group_size` identical boosters mounted
+    in symmetric rotation around the central stack — `group_size=2` is the
+    classic asparagus pair, `group_size=3` a trio (KSP 3-fold symmetry),
+    and so on. `pair_count` then says how many such groups stack inside
+    each other (one inside the next), each dropping in turn.
+
+    Each booster is one engine (`engine_part_id`) plus its own tank stack.
+    All booster instances in this BoosterPair are identical.
 
     When `asparagus` is True, all engines (center + every booster) fire
-    from t=0, and outer pairs feed center via crossfeed: pair K's tanks
-    supply pair K's engines plus all inner-pair engines plus the center
-    engine. Pair K is jettisoned when its tanks empty, then pair K-1
-    becomes the active fuel source, and so on. After the last pair drops
+    from t=0, and outer groups feed center via crossfeed: group K's tanks
+    supply group K's engines plus all inner-group engines plus the center
+    engine. Group K is jettisoned when its tanks empty, then group K-1
+    becomes the active fuel source, and so on. After the last group drops
     the center stage burns its own fuel alone.
     """
 
     engine_part_id: str
     mode_id: str | None = None
     tanks: list[TankGroup] = Field(default_factory=list)
-    pair_count: int = Field(ge=1)        # number of *pairs* (2 boosters each)
+    pair_count: int = Field(ge=1)        # number of groups (each `group_size` boosters)
+    group_size: int = Field(default=2, ge=2)  # boosters per group; 2=pair, 3=trio, etc.
     asparagus: bool = True               # default v1: asparagus crossfeed
 
 

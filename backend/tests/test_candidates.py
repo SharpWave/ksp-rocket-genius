@@ -139,7 +139,12 @@ def test_forbid_throttle_locked_excludes_srbs(catalog):
 @ksp_only
 def test_caliber_filter_keeps_engine_and_tanks_matched(catalog):
     """When top_caliber_m=1.25, every candidate stack is well-formed:
-    either same-caliber throughout, or has an adapter that bridges to top."""
+      - same-caliber: tanks all 1.25m, no adapter.
+      - smaller engine (eng < top): EITHER an adapter bridging the pair AND
+        tanks at engine caliber, OR no adapter AND tanks at top caliber (the
+        engine attaches directly to the lowest top-caliber tank's bottom node).
+      - bigger engine (eng > top): must have an adapter bridging the pair.
+    """
     from app.physics.calibers import diameter_for_part
     req = StageRequirements(
         payload_t=2.7, dv_required=1500, twr_min=0.4, environment="vac",
@@ -150,25 +155,42 @@ def test_caliber_filter_keeps_engine_and_tanks_matched(catalog):
     for c in cands:
         eng = next(e for e in catalog.engines if e.part_id == c.spec.engines[0].engine_part_id)
         eng_diam = diameter_for_part(eng.bulkhead_profiles)
+        # Identify the adapter (if any) and the non-adapter tank diameters.
+        adapter_pair: set[float] = set()
+        non_adapter_diams: set[float] = set()
+        for tg in c.spec.tanks:
+            t = next(t for t in catalog.tanks if t.part_id == tg.tank_part_id)
+            d = diameter_for_part(t.bulkhead_profiles)
+            if t.is_adapter:
+                adapter_pair = {diameter_for_part([p]) for p in t.bulkhead_profiles}
+            else:
+                non_adapter_diams.add(d)
+
         if eng_diam == 1.25:
-            # Same-caliber stack: no adapter, all main tanks 1.25m.
-            for tg in c.spec.tanks:
-                t = next(t for t in catalog.tanks if t.part_id == tg.tank_part_id)
-                if not t.is_adapter:
-                    d = diameter_for_part(t.bulkhead_profiles)
-                    assert d == 1.25, f"non-adapter tank {t.title} has caliber {d} (expected 1.25)"
-        else:
-            # Different-caliber engine: must have an adapter bridging 1.25 ↔ eng_diam.
-            adapter_used = False
-            for tg in c.spec.tanks:
-                t = next(t for t in catalog.tanks if t.part_id == tg.tank_part_id)
-                if t.is_adapter:
-                    adapter_diams = {diameter_for_part([p]) for p in t.bulkhead_profiles}
-                    if 1.25 in adapter_diams and eng_diam in adapter_diams:
-                        adapter_used = True
-                        break
-            assert adapter_used, (
+            assert not adapter_pair, "same-caliber stack should have no adapter"
+            assert non_adapter_diams.issubset({1.25}), (
+                f"non-adapter tanks have caliber {non_adapter_diams}, expected 1.25"
+            )
+        elif eng_diam < 1.25:
+            # Either an adapter bridging the pair (tanks at eng_diam),
+            # or no adapter (tanks at top_caliber=1.25).
+            if adapter_pair:
+                assert 1.25 in adapter_pair and eng_diam in adapter_pair, (
+                    f"adapter {adapter_pair} should bridge 1.25 ↔ {eng_diam}"
+                )
+                assert non_adapter_diams.issubset({eng_diam}), (
+                    f"with adapter, non-adapter tanks should be {eng_diam}, got {non_adapter_diams}"
+                )
+            else:
+                assert non_adapter_diams.issubset({1.25}), (
+                    f"no-adapter going-down stack: tanks should be 1.25m, got {non_adapter_diams}"
+                )
+        else:  # eng_diam > 1.25
+            assert adapter_pair, (
                 f"{eng.title} (eng_diam={eng_diam}) needs an adapter bridging 1.25 ↔ {eng_diam}"
+            )
+            assert 1.25 in adapter_pair and eng_diam in adapter_pair, (
+                f"adapter {adapter_pair} should bridge 1.25 ↔ {eng_diam}"
             )
 
 
