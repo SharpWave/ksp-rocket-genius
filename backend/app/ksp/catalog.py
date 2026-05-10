@@ -12,7 +12,8 @@ import pickle
 from datetime import datetime
 from pathlib import Path
 
-from app.models.part import Engine, EngineMode, IspKey, PartCatalog, Propellant, Tank
+from app.models.part import Engine, EnginePlate, EngineMode, IspKey, PartCatalog, Propellant, Tank
+from app.physics.calibers import diameter_for_part
 
 from .cfg_parser import CfgNode, parse_file
 from .localization import load_localizations, resolve
@@ -23,7 +24,7 @@ log = logging.getLogger(__name__)
 CACHE_PATH = Path(__file__).resolve().parent.parent / "cache" / "catalog.pkl"
 
 # Bump when catalog schema changes so old caches invalidate.
-_CACHE_VERSION = 2
+_CACHE_VERSION = 4
 
 
 def _parse_bulkhead_profiles(part: CfgNode) -> tuple[list[str], bool]:
@@ -201,6 +202,45 @@ def _build_engine(part: CfgNode, loc: dict[str, str]) -> Engine | None:
     )
 
 
+def _build_engine_plate(part: CfgNode, loc: dict[str, str]) -> EnginePlate | None:
+    """Recognise engine plates: `ModuleDecouple` with `isEnginePlate = true`,
+    plus a `ModuleDynamicNodes` carrying NODE_SETs that map symmetry → count.
+    The `isEnginePlate` flag is KSP's own marker — separates real plates
+    (EP-12, EP-25, …) from rotors / turboshafts that share `ModuleDynamicNodes`.
+    """
+    name = part.get_one("name")
+    mass = part.get_float("mass")
+    if not name or mass is None:
+        return None
+    decouple = next(
+        (m for m in part.find_all("MODULE") if m.get_one("name") == "ModuleDecouple"),
+        None,
+    )
+    if decouple is None or (decouple.get_one("isEnginePlate") or "").lower() != "true":
+        return None
+    dyn = next(
+        (m for m in part.find_all("MODULE") if m.get_one("name") == "ModuleDynamicNodes"),
+        None,
+    )
+    if dyn is None:
+        return None
+    counts = [
+        int(c) for ns in dyn.find_all("NODE_SET")
+        if (c := ns.get_float("SetCount")) is not None and c > 1
+    ]
+    if not counts:
+        return None
+    profiles, _surface = _parse_bulkhead_profiles(part)
+    return EnginePlate(
+        part_id=name,
+        title=_resolve_title(part, name, loc),
+        mass_t=mass,
+        top_diameter_m=diameter_for_part(profiles),
+        max_mounts=max(counts),
+        bulkhead_profiles=profiles,
+    )
+
+
 _TANK_CATEGORIES = {"FuelTank"}
 
 
@@ -300,6 +340,8 @@ def build_catalog(install_path: Path, *, use_cache: bool = True) -> PartCatalog:
     loc = load_localizations(gamedata)
     engines_by_id: dict[str, Engine] = {}
     tanks_by_id: dict[str, Tank] = {}
+    plates_by_id: dict[str, EnginePlate] = {}
+    part_masses: dict[str, float] = {}
     has_mm = False
 
     # Walk Squad first so stock parts win on duplicate part_ids.
@@ -326,6 +368,13 @@ def build_catalog(install_path: Path, *, use_cache: bool = True) -> PartCatalog:
         for n in nodes:
             if n.name != "PART":
                 continue
+            # Capture every part's DRY mass. Wet mass is computed per-craft
+            # from the craft file's RESOURCE blocks (because amounts can be
+            # drained pre-launch and the catalog only knows the maxAmount).
+            pname = n.get_one("name")
+            pmass = n.get_float("mass")
+            if pname and pmass is not None and pname not in part_masses:
+                part_masses[pname] = pmass
             # Respect KSP's `category` field. Some parts (e.g. FL-C1000 from
             # Making History) have category=FuelTank but also ship with a
             # tiny built-in sepratron module. The user thinks of them as
@@ -335,6 +384,10 @@ def build_catalog(install_path: Path, *, use_cache: bool = True) -> PartCatalog:
                 tank = _build_tank(n, FUEL_RESOURCES, loc)
                 if tank is not None:
                     tanks_by_id.setdefault(tank.part_id, tank)
+                continue
+            plate = _build_engine_plate(n, loc)
+            if plate is not None:
+                plates_by_id.setdefault(plate.part_id, plate)
                 continue
             engine = _build_engine(n, loc)
             if engine is not None:
@@ -352,6 +405,8 @@ def build_catalog(install_path: Path, *, use_cache: bool = True) -> PartCatalog:
     catalog = PartCatalog(
         engines=engines,
         tanks=tanks,
+        engine_plates=sorted(plates_by_id.values(), key=lambda p: (p.top_diameter_m, p.title)),
+        part_masses=part_masses,
         densities=densities,
         install_path=str(install_path),
         parsed_at=datetime.now(),

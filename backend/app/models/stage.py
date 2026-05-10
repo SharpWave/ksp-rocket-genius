@@ -81,6 +81,11 @@ class StageInput(BaseModel):
     environment: Environment = "vac"
     body: str = "kerbin"
     twr_min: float = 0.0
+    # Pre-launch drain of resources the engines don't consume — the canonical
+    # case is "Nerv on a stock LFO tank, drain the Oxidizer." When True,
+    # un-consumed resources contribute zero mass; when False (default) they
+    # stay in the tank as dead weight (matches a player who forgot to drain).
+    drain_unused_resources: bool = False
 
 
 class StackElementKind(BaseModel):

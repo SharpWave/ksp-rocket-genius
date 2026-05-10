@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import calibers, candidates, design, missions, parts, saves
+from app.api import calibers, candidates, design, engine_sweep, missions, parts, saves
 
 app = FastAPI(title="KSP Rocket Genius", version="0.1.0")
 
@@ -25,6 +25,7 @@ app.include_router(missions.router, prefix="/api")
 app.include_router(candidates.router, prefix="/api")
 app.include_router(saves.router, prefix="/api")
 app.include_router(calibers.router, prefix="/api")
+app.include_router(engine_sweep.router, prefix="/api")
 
 
 @app.get("/api/health")

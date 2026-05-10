@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { CaliberOption, PartCatalog, Tank, TankGroup } from '$lib/api';
+  import { tankWetMass, type CaliberOption, type PartCatalog, type Tank, type TankGroup } from '$lib/api';
   import { partMatchesCaliber } from '$lib/calibers';
 
   interface Props {
@@ -11,6 +11,10 @@
     defaultCaliberM: number;
     /** Notify parent of tank-stack mutations so it can re-evaluate. */
     onChange: (next: TankGroup[]) => void;
+    /** Optional: fuel-wet mass the engine sweep said the stage needs. When
+     *  present, the editor shows a delta indicator vs the sum of the picked
+     *  tanks' wet masses. Pass `null` to hide. */
+    fuelWetTarget?: number | null;
   }
 
   let {
@@ -20,7 +24,22 @@
     allowedTanks,
     defaultCaliberM,
     onChange,
+    fuelWetTarget = null,
   }: Props = $props();
+
+  // Sum of wet masses of the picked tanks (compares directly against the
+  // engine sweep's `fuel_wet_t` target).
+  let pickedWet = $derived.by(() => {
+    let m = 0;
+    for (const g of tankGroups) {
+      const t = catalog.tanks.find((x) => x.part_id === g.tank_part_id);
+      if (t) m += g.count * tankWetMass(t, catalog.densities);
+    }
+    return m;
+  });
+  let targetDelta = $derived(
+    fuelWetTarget != null ? pickedWet - fuelWetTarget : 0,
+  );
 
   // Form-only state. Initialized to 0 then set by the effect below so we
   // don't capture the prop value at mount time only.
@@ -117,6 +136,16 @@
   {#if availableForAdd.length === 0}
     <p class="tank-hint">No tanks at {addCaliberM}m available — try another caliber or unlock more parts in section 2.</p>
   {/if}
+
+  {#if fuelWetTarget != null}
+    {@const overshoot = targetDelta > 0.05}
+    {@const undershoot = targetDelta < -0.05}
+    <div class="fuel-target" class:over={overshoot} class:under={undershoot} class:onpoint={!overshoot && !undershoot}>
+      <span>Tank wet picked: <strong>{pickedWet.toFixed(2)}t</strong></span>
+      <span>Target (TWR-pinned): <strong>{fuelWetTarget.toFixed(2)}t</strong></span>
+      <span>Δ: <strong>{targetDelta >= 0 ? '+' : ''}{targetDelta.toFixed(2)}t</strong></span>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -162,4 +191,15 @@
   button.ghost:hover { color: #e6edf3; border-color: #6e7681; }
   button.tiny { padding: 0.15rem 0.45rem; font-size: 0.78rem; }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .fuel-target {
+    margin-top: 0.5rem; padding: 0.4rem 0.6rem;
+    border: 1px solid #2d333b; border-radius: 4px;
+    display: flex; gap: 1.25rem; flex-wrap: wrap;
+    font-size: 0.82rem; color: #c9d1d9;
+    font-variant-numeric: tabular-nums;
+  }
+  .fuel-target.onpoint { border-color: #238636; background: #0f1d12; }
+  .fuel-target.under   { border-color: #9e6a03; background: #1d150c; }
+  .fuel-target.over    { border-color: #b62324; background: #1d0d0d; }
+  .fuel-target strong  { color: #e6edf3; }
 </style>

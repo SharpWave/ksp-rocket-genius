@@ -1,205 +1,143 @@
-// DesignedStage data model — Phase 2/3/4 of the trip planner / stage designer
-// overhaul.
+// DesignedStage data model — flow-overhaul rewrite.
 //
-// Rocket stages are tracked as a top-down ordered array of DesignedStage
-// records. Index 0 = topmost stage (last to fire = first designed = closest
-// to payload). Each stage owns its own params (TWR, env, body, caliber,
-// extra_mass) plus engine + tank choice and the set of trip legs it claims.
+// Stages are designed top-down: index 0 = topmost stage (last to fire).
+// Each stage's wet mass + extras (decoupler, custom hardware) propagates to
+// the next stage's payload. Mission/leg coverage is gone for now — phase 2
+// of the overhaul will reintroduce it as a thin layer on top of this model.
 //
-// No more auto-grouping from legs. The user starts with one stage and adds
-// more as their design grows: when a confirmed stage's ΔV doesn't cover all
-// remaining legs, the system adds a new draft stage below.
+// The per-stage workflow: user sets payload + TWR + mode → engine sweep
+// returns top-3 per class → user picks one (commits engine + count + class)
+// → user picks tanks → user enters extras → user confirms → next stage.
 
 import type {
-  Environment,
-  Leg,
+  EnginePlate,
+  EngineEfficiencyDTO,
+  EngineGroup,
+  HybridEfficiencyDTO,
   StageEvaluation,
+  SweepMode,
+  ConfigClass,
   TankGroup,
 } from './api';
 
 export type StageStatus = 'draft' | 'confirmed';
 
+/** Plate selection for the center-multi class. Can be a stock plate from the
+ *  catalog or a free-form (mass, max_mounts) override. */
+export interface PlateChoice {
+  part_id: string | null;       // null when user enters mass/mounts manually
+  title: string;
+  mass_t: number;
+  max_mounts: number;
+}
+
 export interface DesignedStage {
   id: string;
   status: StageStatus;
 
-  // ---- user inputs (defaults derived; all editable) ----
-  payload_t_override: number | null;   // null = use propagated payload
-  twr_min: number;
-  twr_body: string;
-  environment: Environment;
-  top_caliber_m: number | null;        // null = derive from stage above
-  extra_mass_t: number;                // decoupler / fairing / adapter
-  forbid_throttle_locked: boolean;
-  is_landing: boolean;
-  allow_asparagus: boolean;            // hidden in v1; auto from env + landing
-  dv_min: number;                      // optional ΔV floor; 0 = no constraint
+  // ---- inputs ----
+  /** When non-null, overrides the propagated payload from the stage above. */
+  payload_t_override: number | null;
+  /** Always-on TWR floor at Kerbin gravity (burn-time floor). */
+  twr_kerbin: number;
+  /** Optional TWR floor at `body`'s gravity (lift-off on Mun, Vall, etc.).
+   *  Null = no body constraint; the engine sweep uses Kerbin TWR alone. */
+  twr_body: number | null;
+  /** Body name for `twr_body` — only meaningful when twr_body is set. */
+  body: string;
+  sweep_mode: SweepMode;
+  /** "I'll drain non-burned resources before launch" — typical for Nerv on
+   *  an LFO tank where the player drains Oxidizer to avoid dead weight. */
+  drain_unused_resources: boolean;
+  plate: PlateChoice | null;
 
-  // ---- engine + tank selection ----
-  engine_part_id: string | null;
-  engine_count: number;
-  tank_caliber_m: number | null;       // null = engine's caliber
+  // ---- class / engine commit ----
+  config_class: ConfigClass | null;
+  /** The engine sweep result the user picked (snapshot — preserved even if
+   *  inputs change so the user can see what they originally committed to).
+   *  EngineEfficiencyDTO for single-engine classes, HybridEfficiencyDTO for
+   *  hybrid (center + radial). Both share `fuel_wet_t` for the tank target. */
+  picked: EngineEfficiencyDTO | HybridEfficiencyDTO | null;
+  /** The engine groups firing in this stage. Single-engine classes commit
+   *  one entry; `hybrid` commits two (center + radial). */
+  engine_groups: EngineGroup[];
+
+  // ---- manual tank picker ----
   tank_groups: TankGroup[];
 
-  // ---- live evaluation ----
-  evaluation: StageEvaluation | null;
+  // ---- inter-stage extras (decoupler + custom hardware) ----
+  decoupler_mass_t: number;
+  custom_hardware_mass_t: number;
 
-  // ---- leg coverage ----
-  claimed_leg_ids: string[];           // in flight order
-  user_touched_coverage: boolean;
+  // ---- live evaluation (server-computed via /api/evaluate) ----
+  evaluation: StageEvaluation | null;
 }
 
-/** Action types that don't consume ΔV — events / docking, never claimed. */
-export const NON_PROPULSIVE_ACTIONS: Set<string> = new Set([
-  'stay', 'drop_subvehicle', 'redock'
-]);
-
 let stageIdCounter = 0;
-
-/** Generate a fresh stable id for a new draft. Independent of leg claims. */
 export function freshStageId(): string {
   stageIdCounter++;
   return `stage-${stageIdCounter}-${Date.now().toString(36)}`;
 }
 
-export interface StageDefaults {
-  environment: Environment;
-  twr_min: number;
-  twr_body: string;
-  is_landing: boolean;
-  forbid_throttle_locked: boolean;
-  warnings: string[];
-}
-
-/**
- * Stage-level defaults derived from a set of legs:
- *   env = atm_to_vac if any atm/atm_to_vac else vac
- *   twr_min = max across all legs
- *   body = leg with the highest twr_min (the constraint that matters most)
- *   landing/throttle = OR across legs
- */
-export function defaultsForLegs(legs: Leg[]): StageDefaults {
-  if (legs.length === 0) {
-    return {
-      environment: 'vac',
-      twr_min: 0.4,
-      twr_body: 'kerbin',
-      is_landing: false,
-      forbid_throttle_locked: false,
-      warnings: [],
-    };
-  }
-  const envs = new Set(legs.map((l) => l.environment));
-  const bodies = new Set(legs.map((l) => l.body));
-  const env: Environment = envs.has('atm_to_vac') || envs.has('atm') ? 'atm_to_vac' : 'vac';
-  const dominant = legs.reduce((max, l) => (l.twr_min > max.twr_min ? l : max), legs[0]);
-  const warnings: string[] = [];
-  if (envs.size > 1) {
-    warnings.push(
-      `Mixed environments (${[...envs].join(', ')}) — engine sized for atm-to-vac (lower effective Isp).`
-    );
-  }
-  if (bodies.size > 1) {
-    warnings.push(
-      `Mixed bodies (${[...bodies].join(', ')}) — TWR computed against ${dominant.body} (the leg with the highest TWR requirement).`
-    );
-  }
-  return {
-    environment: env,
-    twr_min: legs.reduce((m, l) => Math.max(m, l.twr_min), 0),
-    twr_body: dominant.body,
-    is_landing: legs.some((l) => l.action === 'land'),
-    forbid_throttle_locked: legs.some((l) => l.requires_throttle),
-    warnings,
-  };
-}
-
-/**
- * Build a fresh draft DesignedStage. Defaults env/TWR/body from the legs
- * the stage is *likely* to cover (typically the latest unclaimed legs in
- * flight order, since top-down design covers terminal legs first).
- */
-export function newDraftStage(seedLegs: Leg[]): DesignedStage {
-  const defs = defaultsForLegs(seedLegs);
+/** Make a fresh draft stage. Pass a number for `seedPayload` to set an explicit
+ *  payload (used for the first/topmost stage); pass `null` to leave it
+ *  unset so `effectivePayload()` propagates from the stage above. */
+export function newDraftStage(seedPayload: number | null = null): DesignedStage {
   return {
     id: freshStageId(),
     status: 'draft',
-    payload_t_override: null,
-    twr_min: defs.twr_min,
-    twr_body: defs.twr_body,
-    environment: defs.environment,
-    top_caliber_m: null,
-    extra_mass_t: 0,
-    forbid_throttle_locked: defs.forbid_throttle_locked,
-    is_landing: defs.is_landing,
-    allow_asparagus: defs.environment === 'atm_to_vac' && !defs.is_landing,
-    dv_min: 0,
-    engine_part_id: null,
-    engine_count: 1,
-    tank_caliber_m: null,
+    payload_t_override: seedPayload,
+    twr_kerbin: 1.0,
+    twr_body: null,
+    body: 'mun',
+    sweep_mode: 'vac_only',
+    drain_unused_resources: false,
+    plate: null,
+    config_class: null,
+    picked: null,
+    engine_groups: [],
     tank_groups: [],
+    decoupler_mass_t: 0,
+    custom_hardware_mass_t: 0,
     evaluation: null,
-    claimed_leg_ids: [],
-    user_touched_coverage: false,
   };
 }
 
-/**
- * Greedy backward fill: starting from the latest unclaimed propulsive leg,
- * walk in reverse flight order and claim legs as long as the running total
- * fits within the ΔV budget. Top-down design = top stages cover terminal
- * legs, so the latest leg goes first.
- *
- * Returns leg ids in flight order (earliest first).
- */
-export function greedyClaimedLegs(
-  legs: Leg[],
-  alreadyClaimed: Set<string>,
-  dvBudget: number,
-  tolerance = 1.001,
-): string[] {
-  const claimed: string[] = [];
-  let total = 0;
-  for (let i = legs.length - 1; i >= 0; i--) {
-    const leg = legs[i];
-    if (alreadyClaimed.has(leg.id)) continue;
-    if (NON_PROPULSIVE_ACTIONS.has(leg.action)) continue;
-    if (leg.dv_required <= 0) continue;
-    if (total + leg.dv_required > dvBudget * tolerance) break;
-    claimed.push(leg.id);
-    total += leg.dv_required;
-  }
-  return claimed.reverse();
+/** Mass added between this stage and the one below (decoupler + hardware). */
+export function stageExtrasMass(stage: DesignedStage): number {
+  return stage.decoupler_mass_t + stage.custom_hardware_mass_t;
 }
 
-/** Set of leg ids claimed by ANY of the given stages. */
-export function allClaimedLegIds(stages: DesignedStage[]): Set<string> {
-  const out = new Set<string>();
-  for (const s of stages) for (const id of s.claimed_leg_ids) out.add(id);
-  return out;
+/** Wet mass of the confirmed stage as it sits on the launchpad (engines +
+ *  tanks + payload). Falls back to 0 when no evaluation is available yet. */
+export function stageWetMass(stage: DesignedStage): number {
+  return stage.evaluation?.wet_mass_t ?? 0;
 }
 
-/** Legs in the trip not claimed by any stage and that need ΔV. */
-export function unclaimedPropulsiveLegs(
-  legs: Leg[],
-  stages: DesignedStage[],
-): Leg[] {
-  const claimed = allClaimedLegIds(stages);
-  return legs.filter(
-    (l) =>
-      l.dv_required > 0 &&
-      !NON_PROPULSIVE_ACTIONS.has(l.action) &&
-      !claimed.has(l.id),
+/** Resolve the effective payload mass for a stage at index `i`. Uses the
+ *  override when set; otherwise propagates from the stage immediately above
+ *  (its wet mass + that stage's extras). For the topmost stage with no
+ *  override, returns 0 — UIs should require an explicit payload there. */
+export function effectivePayload(stages: DesignedStage[], i: number): number {
+  const stage = stages[i];
+  if (stage.payload_t_override !== null) return stage.payload_t_override;
+  if (i === 0) return 0;
+  const above = stages[i - 1];
+  return stageWetMass(above) + stageExtrasMass(above);
+}
+
+/** Cumulative dV across all confirmed stages (drafts contribute 0). */
+export function cumulativeDv(stages: DesignedStage[]): number {
+  return stages.reduce(
+    (s, st) => s + (st.status === 'confirmed' ? (st.evaluation?.dv_m_s ?? 0) : 0),
+    0,
   );
 }
 
-/** Look up legs by id, preserving the trip's flight order. */
-export function legsByIds(legs: Leg[], ids: string[]): Leg[] {
-  const set = new Set(ids);
-  return legs.filter((l) => set.has(l.id));
-}
-
-/** Sum dv_required across the legs identified by the given ids. */
-export function claimedDv(legs: Leg[], ids: string[]): number {
-  return legsByIds(legs, ids).reduce((s, l) => s + l.dv_required, 0);
-}
+// ---------------------------------------------------------------------------
+// Sidelined exports — kept so LegCoveragePanel.svelte (and any future phase-2
+// mission-design layer) still type-checks. The new flow doesn't reference
+// these; they're here only to avoid breaking sidelined components.
+export const NON_PROPULSIVE_ACTIONS: Set<string> = new Set([
+  'stay', 'drop_subvehicle', 'redock',
+]);

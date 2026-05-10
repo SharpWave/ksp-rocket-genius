@@ -102,9 +102,30 @@ class Tank(BaseModel):
         return len(self.bulkhead_profiles) >= 2
 
 
+class EnginePlate(BaseModel):
+    """Multi-engine cluster mount (Making History 'EP-*' parts).
+
+    Engines mount on the bottom via dynamic nodes; the plate stacks under a
+    tank above. The optimizer charges the plate's mass to the stage's
+    effective payload when sweeping center-multi configs.
+    """
+
+    part_id: str
+    title: str
+    mass_t: float
+    top_diameter_m: float                 # caliber the plate stacks under
+    max_mounts: int                       # max engine count this plate can host
+    bulkhead_profiles: list[str] = Field(default_factory=list)
+
+
 class PartCatalog(BaseModel):
     engines: list[Engine]
     tanks: list[Tank]
+    engine_plates: list[EnginePlate] = Field(default_factory=list)
+    # Mass (tons) for every part in the install — engines, tanks, plates, and
+    # everything else (pods, decouplers, parachutes, batteries, solar panels…).
+    # Lets us sum up a real craft's payload mass when running parity tests.
+    part_masses: dict[str, float] = Field(default_factory=dict)
     densities: dict[str, float]
     install_path: str
     parsed_at: datetime

@@ -30,10 +30,10 @@ from app.models.stage import (
 )
 from app.physics.calibers import diameter_for_part, diameter_for_profile
 
-# Engine-plate dry-mass overhead for multi-engine bottom-mounted clusters.
-# Stock KSP plate masses keyed by the plate's caliber. The optimizer charges
-# this when an EngineGroup has count > 1 and layout in (cluster_mount, bottom_node)
-# — the user's "no clipping" preference means real plate mass is part of the design.
+# Engine-plate dry-mass overhead, kept for the legacy candidates.py optimizer
+# that still imports it. The new per-stage flow folds plate mass into payload
+# at the API layer (the user picks a specific plate from the catalog), so
+# evaluate_stage no longer auto-applies this — see the loop below.
 _ENGINE_PLATE_MASS_BY_DIAM: dict[float, float] = {
     0.625: 0.04,
     1.25:  0.07,
@@ -48,7 +48,6 @@ def _engine_plate_mass(eng_diam: float) -> float:
     """Plate mass (t) for a multi-engine cluster at the given engine caliber."""
     if eng_diam <= 0:
         return 0.20
-    # Round to nearest standard caliber and look up.
     nearest = min(_ENGINE_PLATE_MASS_BY_DIAM.keys(), key=lambda d: abs(d - eng_diam))
     return _ENGINE_PLATE_MASS_BY_DIAM[nearest]
 
@@ -153,6 +152,7 @@ def _engine_fuel_and_dry(engine: Engine, mode: EngineMode, count: int, densities
 
 
 def _tank_fuel(tanks_resolved: list[tuple[TankGroup, Tank]], densities: dict[str, float], consumed: set[str]) -> float:
+    """Sum of resources the engine actually consumes (drives the dV calc)."""
     out = 0.0
     for g, t in tanks_resolved:
         for r, amount in t.capacities.items():
@@ -161,8 +161,32 @@ def _tank_fuel(tanks_resolved: list[tuple[TankGroup, Tank]], densities: dict[str
     return out
 
 
-def _tank_dry(tanks_resolved: list[tuple[TankGroup, Tank]]) -> float:
-    return sum(g.count * t.dry_mass_t for g, t in tanks_resolved)
+def _tank_inert_mass(
+    tanks_resolved: list[tuple[TankGroup, Tank]],
+    densities: dict[str, float],
+    consumed: set[str],
+    drain_unused: bool = False,
+) -> float:
+    """Tank dry mass + any resources the engines DON'T consume.
+
+    Critical for LF-only engines (Nerv) on stock LFO tanks: the Oxidizer
+    can't be burned but stays in the tank as dead weight if the user didn't
+    drain it pre-launch. Treating it as part of the inert mass makes
+    Tsiolkovsky give the actual flown ΔV (matching MechJeb / KER).
+
+    When `drain_unused=True`, unused resources contribute zero mass — the
+    user is telling the tool they'll drain them in the editor before launch,
+    which is standard practice for Nerv-powered upper stages on LFO tanks.
+    """
+    out = 0.0
+    for g, t in tanks_resolved:
+        out += g.count * t.dry_mass_t
+        if drain_unused:
+            continue
+        for r, amount in t.capacities.items():
+            if r not in consumed:
+                out += g.count * amount * densities.get(r, 0.0)
+    return out
 
 
 def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
@@ -227,16 +251,11 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
     # Center stack: engines (dry) + tanks (dry) + tanks (fuel) + SRB built-in fuel.
     center_engine_dry = sum(_engine_fuel_and_dry(e, m, g.count, densities)[1] for g, e, m in center_engines)
     center_srb_fuel = sum(_engine_fuel_and_dry(e, m, g.count, densities)[0] for g, e, m in center_engines)
-    # Engine-plate overhead: when an EngineGroup explicitly says cluster_mount
-    # (multi-engine plate mount), add plate mass sized to the engine's caliber.
-    # Plain bottom_node count > 1 is left alone so SRB-stack clusters and other
-    # legacy specs aren't penalized — those don't actually use a plate.
-    plate_dry = 0.0
-    for g, e, _m in center_engines:
-        if g.count > 1 and g.layout == "cluster_mount":
-            plate_dry += _engine_plate_mass(diameter_for_part(e.bulkhead_profiles))
-    center_engine_dry += plate_dry
-    center_tank_dry = _tank_dry(center_tanks)
+    # NOTE: Plate mass is the caller's responsibility — the new flow passes
+    # the user-picked plate's mass via `payload_t` (since plate is part of
+    # the inter-stage hardware between this stage's engines and the payload
+    # above). No auto-plate logic here.
+    center_tank_dry = _tank_inert_mass(center_tanks, densities, consumed, spec.drain_unused_resources)
     center_tank_fuel = _tank_fuel(center_tanks, densities, consumed)
     center_dry = center_engine_dry + center_tank_dry         # excluding fuel
     center_fuel = center_srb_fuel + center_tank_fuel         # all center fuel
@@ -247,7 +266,7 @@ def evaluate_stage(spec: StageInput, catalog: PartCatalog) -> StageEvaluation:
     # (pair, pair_dry, pair_fuel, pair_thrust, pair_isp_eff)
     for bp, e, m, bp_tanks, radial_e, radial_m in booster_resolved:
         per_booster_engine_fuel, per_booster_engine_dry = _engine_fuel_and_dry(e, m, 1, densities)
-        per_booster_tank_dry = _tank_dry(bp_tanks)
+        per_booster_tank_dry = _tank_inert_mass(bp_tanks, densities, consumed, spec.drain_unused_resources)
         per_booster_tank_fuel = _tank_fuel(bp_tanks, densities, consumed)
         # Optional booster-side radial cluster: N more engines per booster
         # instance, sharing the booster's tanks.

@@ -32,9 +32,18 @@ export interface Tank {
   length_m: number;
   surface_attachable: boolean;
 }
+export interface EnginePlate {
+  part_id: string;
+  title: string;
+  mass_t: number;
+  top_diameter_m: number;
+  max_mounts: number;
+  bulkhead_profiles: string[];
+}
 export interface PartCatalog {
   engines: Engine[];
   tanks: Tank[];
+  engine_plates: EnginePlate[];
   densities: Record<string, number>;
   install_path: string;
   parsed_at: string;
@@ -60,6 +69,8 @@ export interface StageInput {
   environment: Environment;
   body: string;
   twr_min: number;
+  /** Drain resources the engines don't burn (typical: Ox under a Nerv). Default false. */
+  drain_unused_resources?: boolean;
 }
 export interface StageEvaluation {
   name: string;
@@ -264,4 +275,86 @@ export function tankWetMass(tank: Tank, densities: Record<string, number>): numb
     m += amount * (densities[r] ?? 0);
   }
   return m;
+}
+
+// Engine sweep: top-3 best engine + count combinations per configuration class.
+// Replaces the spreadsheet's per-engine TWR-pinned dV-efficiency calc with an
+// HTTP API. Each class returns up to top_k options sorted by efficiency.
+export type SweepMode = 'vac_only' | 'atm_vac';
+
+export interface EngineSweepRequest {
+  payload_t: number;
+  /** Always-on TWR floor at Kerbin gravity (burn-time guarantee). */
+  twr_kerbin: number;
+  /** Optional second floor at `body`'s gravity (lift-off / landing). */
+  twr_body?: number | null;
+  body?: string;
+  sweep_mode: SweepMode;
+  plate_mass_t?: number;
+  plate_max_mounts?: number;
+  allowed_engines?: string[] | null;
+  top_k?: number;
+}
+
+export interface EngineEfficiencyDTO {
+  engine_part_id: string;
+  engine_title: string;
+  count: number;
+  eff: number;
+  dv: number;
+  fuel_wet_t: number;
+  tank_dry_t: number;
+  thrust_kn: number;
+  isp_s: number;
+  twr_kerbin_init: number;
+  twr_body_init: number | null;
+  body: string | null;
+  binding: 'kerbin' | 'body';
+}
+
+export type ConfigClass = 'center_single' | 'center_multi' | 'radial_only' | 'hybrid';
+
+export interface HybridEfficiencyDTO {
+  center_engine_part_id: string;
+  center_engine_title: string;
+  center_count: number;
+  radial_engine_part_id: string;
+  radial_engine_title: string;
+  radial_count: number;
+  eff: number;
+  dv: number;
+  fuel_wet_t: number;
+  tank_dry_t: number;
+  thrust_kn: number;
+  isp_eff_s: number;
+  twr_kerbin_init: number;
+  twr_body_init: number | null;
+  body: string | null;
+  binding: 'kerbin' | 'body';
+}
+
+export interface EngineSweepResponse {
+  center_single: EngineEfficiencyDTO[];
+  center_multi: EngineEfficiencyDTO[];
+  radial_only: EngineEfficiencyDTO[];
+  hybrid: HybridEfficiencyDTO[];
+}
+
+export async function getEngineSweep(req: EngineSweepRequest): Promise<EngineSweepResponse> {
+  const r = await fetch('/api/engine_sweep', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(req)
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: r.statusText }));
+    // FastAPI 422 errors return `detail` as an array of {loc, msg} entries —
+    // stringify those so the user sees "twr_min: Field required" not [object Object].
+    const detail = err.detail;
+    const msg = Array.isArray(detail)
+      ? detail.map((d) => `${(d.loc ?? []).slice(1).join('.')}: ${d.msg}`).join('; ')
+      : (typeof detail === 'string' ? detail : `POST /api/engine_sweep: ${r.status}`);
+    throw new Error(msg);
+  }
+  return r.json();
 }
